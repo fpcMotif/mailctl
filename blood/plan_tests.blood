@@ -1,0 +1,31 @@
+namespace mailctl
+
+test "only json reads go to the host" {
+    for line in ["inbox --json", "--json search --from a@b.c", "show 12 --json --no-color", "stats --json", "search --json -- -h"] {
+        assert is_json_read(line.split(" "))
+    }
+}
+
+test "everything else goes to the original" {
+    for line in ["", "inbox", "--json", "--json --version", "inbox --json --help", "attachments 4 --json", "index build --json"] {
+        assert !is_json_read(line.split(" "))
+    }
+    for line in ["archive 4 --json", "move 4 --mailbox x --json", "draft-create --json", "delete 4 --json", "doctor --json", "--account a inbox --json"] {
+        assert !is_json_read(line.split(" "))
+    }
+}
+
+test "answers from another protocol or with an error are not shown" {
+    let good = "{\"status\":\"completed\",\"protocolVersion\":1,\"exitCode\":3,\"stdoutBase64\":\"aGk=\"}"
+    let .Some(shown) = answer(good)? else { assert false; return }
+    assert shown.code == 3
+    assert std.text.from_utf8(shown.out)? == "hi"
+    assert answer("{\"status\":\"error\",\"protocolVersion\":1}")?.is_none()
+    assert answer("{\"status\":\"completed\",\"protocolVersion\":2}")?.is_none()
+}
+
+test "slashes the host escapes are read back" {
+    let body = "{\"status\":\"completed\",\"protocolVersion\":1,\"exitCode\":0,\"stdoutBase64\":\"Pz8\\/\",\"stderrBase64\":\"\"}"
+    let .Some(shown) = answer(body)? else { assert false; return }
+    assert std.text.from_utf8(shown.out)? == "???"
+}

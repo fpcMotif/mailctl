@@ -1,0 +1,126 @@
+namespace mailctl
+
+const PROTOCOL: u64 = 1
+const TIMEOUT_SECONDS: u64 = 180
+const SECOND: u64 = 1_000_000_000
+const TIMEOUT_FIX: str = "run `mailctl doctor --for-agent --json`"
+const TIMEOUT_MESSAGE: str = "MailCTL Capability Host timed out. It is installed and likely busy or stalled; Full Disk Access is unchanged. Retry, or `mailctl permissions restart-host` if it stays stalled. Do not reinstall. Do not grant Full Disk Access to Terminal or Python."
+
+pub struct Answer {
+    code: u8
+    out: Vec<u8>
+    err: Vec<u8>
+}
+
+priv fn decoded(reply: std.json.Cursor, key: str) -> Vec<u8> fails { std.json.Bad, std.Malformed } {
+    let .Some(field) = reply.get_field(key)? else { return [] }
+    if !(field.kind()? is .Str) { return [] }
+    std.enc.base64_decode_vec(field.as_str()?, .Standard)?
+}
+
+pub fn request(argv: Vec<str>, deadline: i64) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(512)
+    body.push_str("{\"protocolVersion\":")
+    body.push_u64(PROTOCOL)
+    body.push_str(",\"operation\":\"run\",\"argv\":[")
+    for i in 0..argv.len() {
+        if i > 0 { body.push_byte(',') }
+        std.json.push_str(mut body, argv[i])
+    }
+    body.push_str("],\"deadlineEpoch\":")
+    body.push_i64(deadline)
+    body.push_byte('}')
+    body
+}
+
+pub fn answer(body: [u8]) -> Option<Answer> fails { std.json.Bad, std.Malformed } {
+    let reply = std.json.Cursor.new(body)
+    if reply.str_or("status", "error")? == "error" { return .None }
+    if reply.u64_or("protocolVersion", 0)? != PROTOCOL { return .None }
+    let code = reply.u64_or("exitCode", 0)?
+    if code > 255 { return .None }
+    .Some(Answer { code: code.to_u8(), out: decoded(reply, "stdoutBase64")?, err: decoded(reply, "stderrBase64")? })
+}
+
+priv fn setting(name: str) -> str needs { std.sys.Env } {
+    (std.sys.Env.var(name) ?? "").trim()
+}
+
+priv fn original_path() -> str needs { std.sys.Env } {
+    let named = setting("MAILCTL_ORIGINAL")
+    if !named.is_empty() { return named }
+    let bin = setting("MAILCTL_BIN_DIR")
+    if !bin.is_empty() { return std.path.join(bin, "mailctl") }
+    std.path.join(setting("HOME"), "bin/mailctl")
+}
+
+priv fn hand_over(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.ProcSys } {
+    let path = original_path()
+    let me = "${std.os.current_pid()}"
+    if setting("MAILCTL_BLOOD_HANDOFF") == me {
+        std.sys.Stdio.eprintln("mailctl: $path is this program, not the original. Set MAILCTL_ORIGINAL.")
+        return 1
+    }
+    let argv: Vec<str> = [path.clone()]
+    for arg in args { argv.push(arg.clone()) }
+    try {
+        let env = std.sys.EnvMap.set(std.sys.Env.snapshot(), "MAILCTL_BLOOD_HANDOFF", me)?
+        std.sys.exec_replace(path, argv, env)?
+    } catch {
+        std.os.Errno { .. } | std.Malformed { .. } => std.sys.Stdio.eprintln("mailctl: could not start the original at $path. Set MAILCTL_ORIGINAL.")
+    }
+    1
+}
+
+priv fn show(reply: Answer) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Stdio.write_out_or_broken_pipe(reply.out)? { return 1 }
+    if reply.err.len() > 0 { std.sys.Stdio.write_err_bytes(reply.err)? }
+    reply.code
+}
+
+priv fn complain_timeout() needs { std.sys.Stdio } {
+    let text = std.bytes.Bytes.new()
+    text.push_str("{\n  \"code\": \"capability_host_timeout\",\n  \"fix\": ")
+    std.json.push_str(mut text, TIMEOUT_FIX)
+    text.push_str(",\n  \"message\": ")
+    std.json.push_str(mut text, TIMEOUT_MESSAGE)
+    text.push_str(",\n  \"status\": \"error\"\n}")
+    std.sys.Stdio.eprintln(text.to_str() ?? TIMEOUT_MESSAGE)
+}
+
+priv fn redirected() -> bool needs { std.sys.Env } {
+    let mode = setting("MAILCTL_CAPABILITY_HOST")
+    (!mode.is_empty() && mode != "auto") || !setting("MAILCTL_CAPABILITY_HOST_ACTIVE").is_empty()
+}
+
+priv fn socket_path() -> str needs { std.sys.Env } {
+    let named = setting("MAILCTL_CAPABILITY_HOST_SOCKET")
+    if !named.is_empty() { return named }
+    let support = setting("MAILCTL_SUPPORT_DIR")
+    if !support.is_empty() { return std.path.join(support, "capability-host.sock") }
+    std.path.join(setting("HOME"), "Library/Application Support/MailCTL/capability-host.sock")
+}
+
+pub fn main() -> u8
+    needs {
+        std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.ProcSys
+    }
+    fails { std.sys.IoError } {
+    let args = std.os.args()
+    if !is_json_read(args) || redirected() { return hand_over(args) }
+    let deadline = std.sys.Clock.wall().ns / SECOND.to_i64() + TIMEOUT_SECONDS.to_i64()
+    let reply = try {
+        let raw = exchange(socket_path(), request(args, deadline).view_of(), TIMEOUT_SECONDS * SECOND)?
+        answer(raw.view_range(FRAME_HEADER, raw.len()))?
+    } catch {
+        TimedOut { .. } => {
+            complain_timeout()
+            return 1
+        }
+        Unreachable { .. } => .None
+        std.json.Bad { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(found) = reply else { return hand_over(args) }
+    show(found)?
+}

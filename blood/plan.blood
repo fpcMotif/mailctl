@@ -1,0 +1,27 @@
+namespace mailctl
+
+const READS: str = "inbox primary transactions updates promotions uncategorized categories accounts mailboxes mailbox smart-mailboxes vips flags rules signatures search recent unread flagged urgent high-impact follow-up remind-me send-later drafts show info thread body headers links events unsubscribe-info summaries businesses senders stats schema"
+const MAX_ARGS: u64 = 128
+const MAX_ARG_BYTES: u64 = 49152
+
+pub fn listed(names: str, word: str) -> bool {
+    if word.is_empty() || word.contains(" ") { return false }
+    " $names ".contains(" $word ")
+}
+
+pub fn is_json_read(args: Vec<str>) -> bool {
+    if args.is_empty() || args.len() > MAX_ARGS || !args.contains("--json") { return false }
+    let command = ""
+    let literal = false
+    let size: u64 = 0
+    for arg in args {
+        size += arg.len()
+        if arg == "--" { literal = true }
+        if !literal && listed("-h --help -V --version", arg) { return false }
+        if command.is_empty() && !arg.starts_with("-") {
+            if !listed(READS, arg) { return false }
+            command = arg.clone()
+        }
+    }
+    !command.is_empty() && size <= MAX_ARG_BYTES
+}

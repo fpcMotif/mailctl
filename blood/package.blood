@@ -1,0 +1,6 @@
+Package {
+    name: "mailctl"
+    version: "0.1.0"
+    entry: "mailctl.main"
+    ffi: Ffi { symbols: ["execve"] }
+}
